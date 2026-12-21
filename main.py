@@ -1,56 +1,121 @@
 #!/usr/bin/env python3
-"""Pump.fun 6H Paper Sprint (Dec 21): deterministic paper-money momentum bot.
-Enters curves whose real quote reserves are rising fast with real liquidity,
-small capped stakes, exits on stop-loss / take-profit / trailing / time stop.
-Keeps trying fresh mints so at least 20 coins get a round trip. No real funds."""
-import os,sys
-sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),"vendor"))
-import makefun_bot
-SOL=makefun_bot.LAMPORTS_PER_SOL
-STAKE=SOL//25            # 0.04 SOL per entry
-MIN_REAL=2*SOL           # need real liquidity before entering
-STOP=0.72; TAKE=2.1; TRAIL=0.78; TIME_STOP=8000
-seen={}                  # mint -> (slot, real_quote, price)
-peak={}; entered={}; traded=set()
-def price(c):
-    return c.virtual_quote_reserves/c.virtual_token_reserves if c.virtual_token_reserves else 0.0
-def on_batch(state,batch):
-    caps=state.hello["caps"]; tx=state.tx_fee_lamports(); free=state.free_cash_lamports()
-    slots=caps["max_open_positions"]-state.committed_position_count()
-    orders=[]; now=state.slot
-    # exits first
-    for mint,hold in sorted(state.positions.items()):
-        c=state.curves.get(mint)
-        if c is None or c.complete or hold.cost_lamports<=0: continue
-        p=price(c); peak[mint]=max(peak.get(mint,p),p)
-        entry_p=peak.get(mint+":entry",p)
-        ratio=p/entry_p if entry_p else 1.0
-        age=now-entered.get(mint,now)
-        if ratio<=STOP or ratio>=TAKE or (peak[mint]>entry_p*1.25 and p<=peak[mint]*TRAIL) or age>TIME_STOP:
-            if len(orders)<caps["max_orders_per_batch"]:
-                orders.append({"side":"sell","mint":mint,"token_amount":hold.token_amount,"max_slippage_bps":6000})
-    # entries: rising real reserves over recent sightings
-    cands=[]
-    for mint,c in state.curves.items():
-        if c.complete or mint in state.positions or c.real_quote_reserves<MIN_REAL: continue
-        p=price(c)
-        old=seen.get(mint)
-        if old is None:
-            seen[mint]=(now,c.real_quote_reserves,p); continue
-        if now-old[0]>=40:
-            growth=c.real_quote_reserves/max(old[1],1)
-            if growth>=1.18 and p>old[2]:
-                cands.append((-growth,mint))
-            seen[mint]=(now,c.real_quote_reserves,p)
-    for _,mint in sorted(cands):
-        if slots<=0 or len(orders)>=caps["max_orders_per_batch"]: break
-        cap=state.max_buy_lamports(mint); amount=min(cap,STAKE)
-        if amount<SOL//200 or free<amount+tx: continue
-        orders.append({"side":"buy","mint":mint,"quote_lamports":amount,"max_slippage_bps":6000})
-        free-=amount+tx; slots-=1; traded.add(mint)
-        c=state.curves[mint]; peak[mint]=price(c); peak[mint+":entry"]=price(c); entered[mint]=now
-    return orders
-if __name__=="__main__":
-    makefun_bot.run(on_batch)
+"""Pump.fun 6H paper sprint, dec21 rewrite in submitting session.
 
-# revision dec21: submitting-session review, behaviour unchanged
+Momentum paper bot: buy curves whose real quote reserves keep rising
+with real liquidity behind them, small capped stakes, and exit on
+stop-loss, take-profit, trailing stop, or a time stop. Fresh mints
+keep being scanned so plenty of coins get a round trip. Paper only.
+"""
+import os
+import sys
+
+sys.path.insert(
+    0,
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"),
+)
+import makefun_bot
+
+LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
+STAKE_LAMPORTS = LAMPORTS // 25
+MIN_REAL_RESERVES = 2 * LAMPORTS
+STOP_RATIO = 0.72
+TAKE_RATIO = 2.1
+TRAIL_RATIO = 0.78
+TIME_STOP_SLOTS = 8000
+SLIPPAGE_BPS = 6000  # wide, paper fills on fast curves
+
+sightings = {}
+peaks = {}
+entry_prices = {}
+entered_at = {}
+traded_mints = set()
+
+
+def curve_price(curve):
+    if not curve.virtual_token_reserves:
+        return 0.0
+    return curve.virtual_quote_reserves / curve.virtual_token_reserves
+
+
+def exit_orders(state, caps, now):
+    orders = []
+    for mint, holding in sorted(state.positions.items()):
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete:
+            continue
+        if holding.cost_lamports <= 0:
+            continue
+        price = curve_price(curve)
+        peaks[mint] = max(peaks.get(mint, price), price)
+        entry = entry_prices.get(mint, price)
+        ratio = price / entry if entry else 1.0
+        age = now - entered_at.get(mint, now)
+        trailing = peaks[mint] > entry * 1.25 and price <= peaks[mint] * TRAIL_RATIO
+        if ratio <= STOP_RATIO or ratio >= TAKE_RATIO or trailing or age > TIME_STOP_SLOTS:
+            if len(orders) < caps["max_orders_per_batch"]:
+                orders.append(
+                    {
+                        "side": "sell",
+                        "mint": mint,
+                        "token_amount": holding.token_amount,
+                        "max_slippage_bps": SLIPPAGE_BPS,
+                    }
+                )
+    return orders
+
+
+def entry_candidates(state, now):
+    candidates = []
+    for mint, curve in state.curves.items():
+        if curve.complete or mint in state.positions:
+            continue
+        if curve.real_quote_reserves < MIN_REAL_RESERVES:
+            continue
+        price = curve_price(curve)
+        previous = sightings.get(mint)
+        if previous is None:
+            sightings[mint] = (now, curve.real_quote_reserves, price)
+            continue
+        seen_slot, seen_reserves, seen_price = previous
+        if now - seen_slot >= 40:
+            growth = curve.real_quote_reserves / max(seen_reserves, 1)
+            if growth >= 1.18 and price > seen_price:
+                candidates.append((-growth, mint))
+            sightings[mint] = (now, curve.real_quote_reserves, price)
+    candidates.sort()
+    return candidates
+
+
+def on_batch(state, batch):
+    caps = state.hello["caps"]
+    tx_fee = state.tx_fee_lamports()
+    free_cash = state.free_cash_lamports()
+    slots = caps["max_open_positions"] - state.committed_position_count()
+    now = state.slot
+    orders = exit_orders(state, caps, now)
+    for _neg_growth, mint in entry_candidates(state, now):
+        if slots <= 0 or len(orders) >= caps["max_orders_per_batch"]:
+            break
+        amount = min(state.max_buy_lamports(mint), STAKE_LAMPORTS)
+        if amount < LAMPORTS // 200 or free_cash < amount + tx_fee:
+            continue
+        orders.append(
+            {
+                "side": "buy",
+                "mint": mint,
+                "quote_lamports": amount,
+                "max_slippage_bps": SLIPPAGE_BPS,
+            }
+        )
+        free_cash -= amount + tx_fee
+        slots -= 1
+        traded_mints.add(mint)
+        price = curve_price(state.curves[mint])
+        peaks[mint] = price
+        entry_prices[mint] = price
+        entered_at[mint] = now
+    return orders
+
+
+if __name__ == "__main__":
+    makefun_bot.run(on_batch)
