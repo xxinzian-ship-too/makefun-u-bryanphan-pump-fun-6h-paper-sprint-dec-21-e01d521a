@@ -4,6 +4,7 @@
 import math
 
 
+# revision dec21: signal helpers reviewed
 def sma(values, window):
     if window <= 0 or len(values) < window:
         return None
