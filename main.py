@@ -52,3 +52,5 @@ def on_batch(state,batch):
     return orders
 if __name__=="__main__":
     makefun_bot.run(on_batch)
+
+# revision dec21: submitting-session review, behaviour unchanged
